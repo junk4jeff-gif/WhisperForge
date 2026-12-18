@@ -1,0 +1,741 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Whisperforge</title>
+<style>
+:root{color-scheme:dark;--bg:#11131a;--panel:#1a1e29;--edge:#353d50;--ink:#f2f4ff;--muted:#b1b9cc;--accent:#bbadff;--wave:#a292ff;--play:#f6c987}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:clamp(16px,4vw,48px)}h1{margin:0 0 16px;font-size:clamp(30px,6vw,52px);letter-spacing:-.065em}h2{font-size:17px;margin:0}p{margin:8px 0}.group{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.grow{flex:1}.panel,details{border:1px solid var(--edge);border-radius:12px;background:var(--panel);padding:14px;margin:12px 0}.timeline{position:relative;margin-top:12px}.time{font-variant-numeric:tabular-nums;color:var(--muted);margin-left:auto}button,select,input{font:inherit}button,select,input[type=number]{background:#252a39;color:var(--ink);border:1px solid #49536a;border-radius:7px;padding:7px 10px}button{cursor:pointer}button:focus-visible,canvas:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:disabled{opacity:.45;cursor:default}button.primary{background:var(--accent);color:#161026;border-color:transparent;font-weight:700}button[aria-pressed=true]{border-color:var(--play);color:var(--play)}input[type=range],input[type=checkbox]{accent-color:var(--accent)}input[type=range]{max-width:100%}input[type=number]{width:6.1em}label{display:inline-flex;gap:7px;align-items:center;flex-wrap:wrap}canvas{width:100%;height:118px;display:block;border-radius:6px;background:#121622;touch-action:none}.lane{height:87px;cursor:crosshair}.cursor{position:absolute;top:0;bottom:0;background:var(--play);width:1px;pointer-events:none}.summary{cursor:pointer;font-weight:700}.help,#status{color:var(--muted);font-size:13px}.bar{margin-top:10px}.recording{color:#ffadac}
+</style>
+</head>
+<body><main>
+<h1>Whisperforge</h1>
+<div class="group">
+  <button id="record">Record</button><button id="import">Import audio</button>
+  <input id="audioFile" type="file" accept="audio/*,.wav,.ogg,.m4a,.mp3,.aiff,.webm,.flac" hidden>
+  <span class="grow"></span>
+  <button id="open">Open project</button><button id="save" disabled>Save project</button>
+  <input id="projectFile" type="file" accept=".whisper,application/octet-stream" hidden>
+  <button id="export" class="primary" disabled>Export WAV</button>
+</div>
+<p id="status" role="status">Record or import an audio clip.</p>
+<section class="panel" aria-labelledby="clip">
+  <div class="group"><h2 id="clip">Audio clip</h2><span id="clock" class="time">0.00 / 0.00 s</span></div>
+  <div class="timeline"><canvas id="wave" aria-label="Audio waveform"></canvas><div class="cursor"></div></div>
+  <div class="group bar">
+    <button id="play" disabled>Play</button><button id="stop" disabled>Stop</button>
+    <button id="original" aria-pressed="false">Original</button>
+    <input id="seek" class="grow" type="range" min="0" max="1" value="0" step="any" aria-label="Playback position" disabled>
+    <button id="undo" disabled>Undo</button><button id="redo" disabled>Redo</button>
+  </div>
+</section>
+<section aria-labelledby="effectsHeading">
+  <div class="group"><h2 id="effectsHeading" class="grow">Effects</h2>
+    <select id="preset" aria-label="Effect preset">
+      <option>Ghost Whisper</option><option>Haunted Room</option><option>Broken Radio</option><option>Creature Voice</option>
+    </select><button id="add" disabled>Add effect</button>
+  </div>
+  <div id="effects"></div>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
+const presets = Array.from($('preset').options, option => option.value);
+const defaults = [0.85, 0.45, 0.7, 0.7];
+let ac, audio, bytes, clipName, effects = [], history = [], future = [];
+let player, playingFrom, position = 0, rendered, renderTimer, recorder, loading = false;
+let original = false, saveQueue = Promise.resolve(), storage;
+const status = msg => $('status').textContent = msg;
+const duration = () => audio?.duration || 0;
+const clone = value => structuredClone(value);
+const available = () => audio && !loading && !recorder;
+const context = () => ac ||= new AudioContext();
+
+function openStorage() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('whisperforge', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('projects');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+function disk(mode, action) {
+  return new Promise((resolve, reject) => {
+    const tx = storage.transaction('projects', mode);
+    const request = action(tx.objectStore('projects'));
+    tx.oncomplete = () => resolve(request.result);
+    tx.onabort = tx.onerror = () => reject(tx.error || request.error);
+  });
+}
+function autosave() {
+  if (!audio) return;
+  if (!storage) return status('Browser autosave is unavailable. Use Save project to keep your edits.');
+  const current = { bytes, clipName, effects: clone(effects) };
+  saveQueue = saveQueue.catch(() => {}).then(() =>
+    disk('readwrite', store => store.put(current, 'latest'))
+  ).then(() => {
+    if (!loading && !recorder) status('Autosaved in this browser.');
+  }).catch(() => status('Autosave failed. Use Save project to keep your edits.'));
+}
+function updateControls() {
+  for (const id of ['save','export','play','stop','seek','add']) $(id).disabled = !available();
+  $('open').disabled = $('import').disabled = loading || !!recorder;
+  $('record').disabled = loading;
+  $('undo').disabled = !available() || !history.length;
+  $('redo').disabled = !available() || !future.length;
+}
+function commit(before, redraw = true) {
+  if (JSON.stringify(before) === JSON.stringify(effects)) return;
+  history.push(before);
+  if (history.length > 80) history.shift();
+  future = [];
+  if (redraw) drawEffects();
+  scheduleRender();
+  updateControls();
+  autosave();
+}
+function change(fn, redraw = true) {
+  const before = clone(effects);
+  fn();
+  commit(before, redraw);
+}
+function travel(from, to) {
+  if (!available() || !from.length) return;
+  to.push(clone(effects));
+  effects = from.pop();
+  drawEffects();
+  scheduleRender();
+  updateControls();
+  autosave();
+}
+
+function validateEffects(list) {
+  if (!Array.isArray(list)) throw Error('Invalid effect list');
+  const number = (n, fallback) => Number.isFinite(n) ? clamp(n) : fallback;
+  return list.map(e => {
+    if (!e || !presets.includes(e.name)) throw Error('Unknown effect');
+    const start = number(e.start, .68);
+    return {
+      name:e.name, enabled:e.enabled !== false, chain:e.chain === true,
+      amount:number(e.amount, .75), start, end:clamp(number(e.end, 1), start),
+      fade:number(e.fade,.1), points:Array.isArray(e.points) ? e.points.map(p =>
+        [number(p?.[0],0), number(p?.[1],1)]).sort((a,b) => a[0]-b[0]) : []
+    };
+  });
+}
+async function install(blob, name, list = []) {
+  const decoded = await context().decodeAudioData(await blob.arrayBuffer());
+  pause();
+  clearTimeout(renderTimer);
+  audio = decoded;
+  bytes = blob;
+  clipName = name;
+  effects = list;
+  history = [];
+  future = [];
+  position = 0;
+  rendered = null;
+  $('clip').textContent = name;
+  drawWave($('wave'));
+  drawEffects();
+  updateControls();
+}
+async function load(action) {
+  loading = true;
+  updateControls();
+  status('Reading audio…');
+  try {
+    await action();
+  } catch (error) {
+    console.error(error);
+    status('Could not read that file. Try a WAV or a project saved by Whisperforge.');
+    return;
+  } finally {
+    loading = false;
+    updateControls();
+  }
+  autosave();
+}
+function listenFile(id, action) {
+  $(id).onchange = () => {
+    const file = $(id).files[0];
+    $(id).value = '';
+    if (file) load(() => action(file));
+  };
+}
+listenFile('audioFile', file => install(file, file.name));
+listenFile('projectFile', async file => {
+  const size = new DataView(await file.slice(0,4).arrayBuffer()).getUint32(0, true);
+  if (size === 0 || size > file.size - 4) throw Error('Invalid project header');
+  const data = JSON.parse(await file.slice(4,4+size).text());
+  if (data.format !== 'Whisperforge 1' || typeof data.name !== 'string') throw Error('Invalid project');
+  await install(file.slice(4+size), data.name, validateEffects(data.effects));
+});
+$('import').onclick = () => $('audioFile').click();
+$('open').onclick = () => $('projectFile').click();
+$('record').onclick = async () => {
+  if (recorder) {
+    if (recorder.state === 'recording') recorder.stop();
+    return;
+  }
+  let stream;
+  loading = true;
+  updateControls();
+  try {
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw Error('No microphone API');
+    pause();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation:false, noiseSuppression:false, autoGainControl:false
+    }});
+    const capture = new MediaRecorder(stream);
+    const parts = [];
+    capture.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
+    const reset = () => {
+      stream.getTracks().forEach(track => track.stop());
+      recorder = null;
+      $('record').textContent = 'Record';
+      $('record').classList.remove('recording');
+      updateControls();
+    };
+    capture.onerror = () => { reset(); status('Microphone recording stopped unexpectedly.'); };
+    capture.onstop = () => {
+      if (recorder !== capture) return;
+      reset();
+      load(() => install(new Blob(parts, {type:capture.mimeType}), 'Microphone recording'));
+    };
+    capture.start();
+    recorder = capture;
+    $('record').textContent = 'Stop recording';
+    $('record').classList.add('recording');
+    status('Recording…');
+  } catch (error) {
+    stream?.getTracks().forEach(track => track.stop());
+    status('Microphone access failed. Allow microphone access in your browser or use Import audio.');
+  } finally {
+    loading = false;
+    updateControls();
+  }
+};
+function download(blob, name) {
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 10000);
+}
+function fileName() { return clipName.replace(/\.[^.]+$/, '') || 'whisperforge'; }
+$('save').onclick = () => {
+  const header = new TextEncoder().encode(JSON.stringify({format:'Whisperforge 1', name:clipName, effects}));
+  const size = new Uint8Array(4);
+  new DataView(size.buffer).setUint32(0, header.length, true);
+  download(new Blob([size, header, bytes], {type:'application/octet-stream'}), fileName()+'.whisper');
+};
+$('export').onclick = () => {
+  try {
+    const output = render();
+    download(toWav(output), fileName()+'-fx.wav');
+  } catch (error) {
+    console.error(error);
+    status('Could not export this clip.');
+  }
+};
+
+function toWav(buffer) {
+  const channels = Array.from({length:buffer.numberOfChannels}, (_,i) => buffer.getChannelData(i));
+  const count = channels.length;
+  const size = buffer.length * count * 2;
+  const wav = new DataView(new ArrayBuffer(size+44));
+  const label = (at, str) => [...str].forEach((c,i) => wav.setUint8(at+i,c.charCodeAt(0)));
+  const u16 = (at,n) => wav.setUint16(at,n,true);
+  const u32 = (at,n) => wav.setUint32(at,n,true);
+  label(0,'RIFF'); u32(4,size+36); label(8,'WAVE'); label(12,'fmt ');
+  u32(16,16); u16(20,1); u16(22,count); u32(24,buffer.sampleRate);
+  u32(28,buffer.sampleRate*count*2); u16(32,count*2); u16(34,16);
+  label(36,'data'); u32(40,size);
+  let offset = 44;
+  for (let i=0; i<buffer.length; i++) {
+    for (const channel of channels) {
+      const sample = clamp(channel[i],-1,1);
+      wav.setInt16(offset,Math.round(sample*(sample<0?32768:32767)),true);
+      offset += 2;
+    }
+  }
+  return new Blob([wav.buffer],{type:'audio/wav'});
+}
+
+function curveAt(points, x) {
+  if (!points.length) return 1;
+  let left = points[0];
+  for (let j=1; j<points.length; j++) {
+    const right = points[j];
+    if (x <= right[0]) {
+      const t = right[0] === left[0] ? 0 : clamp((x-left[0])/(right[0]-left[0]));
+      return left[1]+(right[1]-left[1])*t;
+    }
+    left = right;
+  }
+  return left[1];
+}
+function envelope(effect, frames, dryLength, sr) {
+  const level = new Float32Array(frames);
+  const fade = effect.fade * sr;
+  const last = Math.max(1,dryLength-1);
+  let index = 0;
+  const {points} = effect;
+  for (let i=0; i<frames; i++) {
+    const x = clamp(i/last);
+    while (index+1 < points.length && x > points[index+1][0]) index++;
+    const left = points[index], right = points[index+1];
+    let amount = left?.[1] ?? 1;
+    if (right && right[0]>left[0]) amount += (right[1]-amount)*clamp((x-left[0])/(right[0]-left[0]));
+    if (effect.name==='Ghost Whisper' && effect.end>effect.start) {
+      const n = Math.min(i,last);
+      const from = effect.start===0 ? 1 : clamp((n-effect.start*last+fade)/Math.max(1,fade));
+      const to = effect.end===1 ? 1 : clamp((effect.end*last+fade-n)/Math.max(1,fade));
+      amount *= 1-Math.min(from,to);
+    }
+    level[i] = amount*effect.amount;
+  }
+  return level;
+}
+function noiseGenerator() {
+  let seed = 49181;
+  return () => {
+    seed = (Math.imul(1664525,seed)+1013904223) >>> 0;
+    return seed/2147483648-1;
+  };
+}
+function tapPitch(source, i, sr, ratio, initialPhase) {
+  const grain = sr*.085;
+  const phase = (i*(1-ratio)/grain+initialPhase)%1;
+  const other = (phase+.5)%1;
+  const read = time => {
+    const k = Math.floor(time);
+    if (k<0) return 0;
+    const a = source[k] || 0, b = source[k+1] || 0;
+    return a+(b-a)*(time-k);
+  };
+  const gain = .5-.5*Math.cos(2*Math.PI*phase);
+  return gain*read(i-phase*grain)+(1-gain)*read(i-other*grain);
+}
+function apply(effect, source, target, level, sr, channel) {
+  const alpha = hz => 1-Math.exp(-2*Math.PI*hz/sr);
+  const frames = target.length;
+  let low = 0, mid = 0, peak = 0;
+  const noise = noiseGenerator();
+  if (effect.name==='Haunted Room') {
+    const delays = [.039,.067,.103,.141,.181].map((t,j) =>
+      new Float32Array(Math.max(1,Math.round((t+channel*.002*(j%2?1:-1))*sr))));
+    const lowpass = alpha(2600);
+    for (let i=0;i<frames;i++) {
+      const input = source[i] || 0;
+      let wet = 0;
+      for (let j=0;j<delays.length;j++) {
+        const line = delays[j], k=i%line.length, returnSample=line[k];
+        line[k] = input*.25+returnSample*.63;
+        wet += returnSample * (j%2 ? -.5 : .5);
+      }
+      low += lowpass*(wet-low);
+      target[i] += low*level[i];
+    }
+    return;
+  }
+  const ghost = effect.name==='Ghost Whisper';
+  const radio = effect.name==='Broken Radio';
+  const lo = alpha(ghost?410:2250), hi=alpha(430);
+  let dropout=0, radioGain=1;
+  for (let i=0;i<frames;i++) {
+    const input=source[i] || 0;
+    let wet;
+    if (ghost || radio) {
+      low += lo*(input-low);
+      const grit=noise();
+      peak=Math.max(Math.abs(input),peak*.9994);
+      if (ghost) {
+        wet=.23*low+(Math.abs(grit)>.976 ? grit*peak*.18 : 0);
+      } else {
+        mid += hi*(low-mid);
+        if (dropout>0) dropout--;
+        else if (grit>.9998) dropout=Math.round(sr*.065);
+        radioGain += .014*((dropout ? .12 : 1)-radioGain);
+        wet=Math.tanh((low-mid)*3)*.74*radioGain+grit*peak*.071;
+      }
+    } else {
+      wet=.78*tapPitch(source,i,sr,.71,0)+.29*tapPitch(source,i,sr,.69,.12);
+    }
+    target[i] += (wet-input)*level[i];
+  }
+}
+function render() {
+  if (rendered) return rendered;
+  const active = effects.filter(e => e.enabled && e.amount>0);
+  if (!active.length) return audio;
+  const sr = audio.sampleRate;
+  const extra = active.reduce((tail,e) => e.name==='Haunted Room'
+    ? (e.chain ? tail+1.8 : Math.max(tail,1.8)) : tail,0);
+  const frames = audio.length+Math.round(extra*sr);
+  const output = context().createBuffer(audio.numberOfChannels,frames,sr);
+  for (let c=0;c<audio.numberOfChannels;c++) output.getChannelData(c).set(audio.getChannelData(c));
+  for (const e of active) {
+    const level = envelope(e,frames,audio.length,sr);
+    for (let c=0;c<audio.numberOfChannels;c++) {
+      const target = output.getChannelData(c);
+      const input = e.chain ? new Float32Array(target) : audio.getChannelData(c);
+      apply(e,input,target,level,sr,c);
+    }
+  }
+  let peak=1;
+  for (let c=0;c<output.numberOfChannels;c++) {
+    for (const v of output.getChannelData(c)) peak=Math.max(peak,Math.abs(v));
+  }
+  if (peak>1) {
+    for (let c=0;c<output.numberOfChannels;c++) {
+      const data=output.getChannelData(c);
+      for (let i=0;i<frames;i++) data[i]/=peak;
+    }
+  }
+  rendered=output;
+  return output;
+}
+
+function playbackPosition() { return player ? position+ac.currentTime-playingFrom : position; }
+function pause() {
+  if (!player) return;
+  position=playbackPosition();
+  const old=player;
+  player=null;
+  old.onended=null;
+  old.stop();
+  $('play').textContent='Play';
+}
+function start() {
+  if (!audio) return;
+  const buffer=original ? audio : render();
+  if (position>=buffer.duration) position=0;
+  const node=context().createBufferSource();
+  node.buffer=buffer;
+  const gain=ac.createGain();
+  gain.gain.setValueAtTime(0,ac.currentTime);
+  gain.gain.linearRampToValueAtTime(1,ac.currentTime+.008);
+  node.connect(gain).connect(ac.destination);
+  player=node;
+  playingFrom=ac.currentTime;
+  node.onended=() => {
+    if (player!==node) return;
+    player=null;
+    position=0;
+    $('play').textContent='Play';
+  };
+  node.start(playingFrom,position);
+  $('play').textContent='Pause';
+}
+function restartIfPlaying() {
+  if (!player) return;
+  pause();
+  try { start(); }
+  catch (error) { console.error(error); status('Could not preview this clip.'); }
+}
+function scheduleRender() {
+  rendered=null;
+  clearTimeout(renderTimer);
+  if (!original && player) renderTimer=setTimeout(restartIfPlaying,110);
+}
+$('play').onclick=async () => {
+  if (player) return pause();
+  try {
+    await context().resume();
+    if (!player && available()) start();
+  } catch (error) { console.error(error); status('Could not preview this clip.'); }
+};
+$('stop').onclick=() => {pause();position=0;};
+$('original').onclick=() => {
+  original=!original;
+  $('original').setAttribute('aria-pressed',String(original));
+  restartIfPlaying();
+};
+function seekTo(p) {
+  const wasPlaying=!!player;
+  pause();
+  position=clamp(p)*duration();
+  if (wasPlaying) start();
+}
+$('seek').oninput=() => seekTo(Number($('seek').value));
+$('wave').onclick=e => {if (audio) seekTo(e.offsetX/$('wave').clientWidth);};
+function tick() {
+  const t=playbackPosition(), d=duration();
+  const x=d ? clamp(t/d) : 0;
+  $('clock').textContent=t.toFixed(2)+' / '+d.toFixed(2)+' s';
+  $('seek').value=x;
+  document.querySelectorAll('.cursor').forEach(cursor => cursor.style.left=(x*100)+'%');
+  requestAnimationFrame(tick);
+}
+
+const peakCache=new Map();
+function drawWave(canvas, effect=null) {
+  const w=canvas.clientWidth, h=canvas.clientHeight;
+  if (!w || !h) return;
+  const scale=window.devicePixelRatio || 1;
+  if (canvas.width!==Math.round(w*scale)) canvas.width=Math.round(w*scale);
+  if (canvas.height!==Math.round(h*scale)) canvas.height=Math.round(h*scale);
+  const ctx=canvas.getContext('2d');
+  ctx.setTransform(scale,0,0,scale,0,0);
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle='#32394a';
+  ctx.beginPath();
+  ctx.moveTo(0,h/2);
+  ctx.lineTo(w,h/2);
+  ctx.stroke();
+  if (audio) {
+    const xSteps=Math.ceil(w);
+    const key=audio;
+    let cache=peakCache.get(key);
+    if (!cache) {
+      peakCache.clear();
+      cache=new Map();
+      peakCache.set(key,cache);
+    }
+    if (!cache.has(xSteps)) {
+      const data=audio.getChannelData(0);
+      const tops=new Float32Array(xSteps), bottoms=new Float32Array(xSteps);
+      for (let x=0;x<xSteps;x++) {
+        const first=Math.floor(x*data.length/xSteps), last=Math.floor((x+1)*data.length/xSteps);
+        for (let i=first;i<Math.max(first+1,last);i++) {
+          tops[x]=Math.max(tops[x],data[i]); bottoms[x]=Math.min(bottoms[x],data[i]);
+        }
+      }
+      cache.set(xSteps,[tops,bottoms]);
+    }
+    const [tops,bottoms]=cache.get(xSteps);
+    ctx.strokeStyle=effect?'#39354d':'#a292ff';
+    ctx.beginPath();
+    for (let x=0;x<xSteps;x++) {
+      ctx.moveTo(x+.5,h/2-tops[x]*h*.46);
+      ctx.lineTo(x+.5,h/2-bottoms[x]*h*.46);
+    }
+    ctx.stroke();
+  }
+  if (!effect) return;
+  const y=p => 7+(1-p)*(h-14);
+  if (effect.name==='Ghost Whisper' && effect.end>effect.start) {
+    ctx.fillStyle='#ffc57427';
+    ctx.fillRect(effect.start*w,0,(effect.end-effect.start)*w,h);
+    ctx.fillStyle='#f6c987';
+    for (const handle of [effect.start,effect.end]) {
+      ctx.fillRect(handle*w-1,0,2,h);
+      ctx.fillRect(clamp(handle*w-5,0,w-10),0,10,12);
+    }
+  }
+  ctx.strokeStyle='#bbadff';
+  ctx.lineWidth=2;
+  ctx.beginPath();
+  ctx.moveTo(0,y(curveAt(effect.points,0)));
+  for (const [x,p] of effect.points) ctx.lineTo(x*w,y(p));
+  ctx.lineTo(w,y(curveAt(effect.points,1)));
+  ctx.stroke();
+  ctx.fillStyle='#e1d8ff';
+  for (const [x,p] of effect.points) {
+    ctx.beginPath();
+    ctx.arc(clamp(x*w,4,w-4),y(p),4,0,Math.PI*2);
+    ctx.fill();
+  }
+}
+function element(tag, text='', className='') {
+  const el=document.createElement(tag);
+  el.textContent=text;
+  el.className=className;
+  return el;
+}
+function button(label, onclick, disabled=false) {
+  const el=element('button',label);
+  el.onclick=onclick;
+  el.disabled=disabled;
+  return el;
+}
+function labeled(label, input) {
+  const el=element('label',label);
+  el.append(input);
+  return el;
+}
+function field(value, max, step, update) {
+  const el=element('input');
+  Object.assign(el,{type:'number',min:0,max,value,step});
+  el.onchange=() => {
+    const n=el.valueAsNumber;
+    if (Number.isFinite(n)) change(() => update(clamp(n,0,max)));
+    else el.value=value;
+  };
+  return el;
+}
+const collapsed=new WeakSet();
+const selectedPoint=new WeakMap();
+function drawEffects() {
+  const host=$('effects');
+  host.replaceChildren();
+  effects.forEach((e,index) => {
+    const band=element('details');
+    band.open=!collapsed.has(e);
+    band.addEventListener('toggle',() => {
+      if (band.open) {collapsed.delete(e);drawWave(canvas,e);}
+      else collapsed.add(e);
+    });
+    band.append(element('summary',e.name,'summary'));
+    const row=element('div','','group bar');
+    const enabled=element('input');
+    enabled.type='checkbox';
+    enabled.checked=e.enabled;
+    enabled.onchange=() => change(() => e.enabled=enabled.checked,false);
+    const amount=element('input');
+    Object.assign(amount,{type:'range',min:0,max:100,value:Math.round(e.amount*100)});
+    const percent=element('output',amount.value+'%');
+    let initial;
+    amount.oninput=() => {
+      initial ||= clone(effects);
+      e.amount=+amount.value/100;
+      percent.textContent=amount.value+'%';
+      scheduleRender();
+    };
+    amount.onchange=() => {
+      if (initial) commit(initial,false);
+      initial=null;
+    };
+    const input=element('select');
+    input.append(new Option('Original recording','original'),new Option('Effects above','chain'));
+    input.value=e.chain?'chain':'original';
+    input.onchange=() => change(() => e.chain=input.value==='chain',false);
+    const move=delta => change(() => {
+      const [current]=effects.splice(index,1);
+      effects.splice(index+delta,0,current);
+    });
+    row.append(labeled('On',enabled),labeled('Amount',amount),percent,
+      labeled('Process audio from',input),element('span','','grow'),
+      button('Move up',()=>move(-1),index===0),
+      button('Move down',()=>move(1),index===effects.length-1),
+      button('Remove',()=>change(()=>effects.splice(index,1))));
+    band.append(row);
+    const timeline=element('div','','timeline');
+    const canvas=element('canvas','','lane');
+    canvas.setAttribute('aria-label',e.name+' automation timeline');
+    timeline.append(canvas,element('div','','cursor'));
+    band.append(timeline,element('p',
+      'Click to add an automation point. Drag it to set when the effect changes and by how much.',
+      'help'));
+    if (e.name==='Ghost Whisper') {
+      const region=element('div','','group bar');
+      const d=duration();
+      region.append(labeled('Reveal start (s)',field(+(e.start*d).toFixed(3),d,.001,
+        n=>e.start=Math.min(e.end,n/d))),labeled('Reveal end (s)',field(+(e.end*d).toFixed(3),d,.001,
+        n=>e.end=Math.max(e.start,n/d))),labeled('Fade (ms)',field(Math.round(e.fade*1000),1000,1,
+        n=>e.fade=n/1000)));
+      band.append(region);
+    }
+    const pointRow=element('div','','group bar');
+    const point=selectedPoint.get(e);
+    pointRow.append(button('Add point at playhead',() => change(() => {
+      const x=clamp(playbackPosition()/duration());
+      const newPoint=[x,curveAt(e.points,x)];
+      e.points.push(newPoint);
+      e.points.sort((a,b)=>a[0]-b[0]);
+      selectedPoint.set(e,newPoint);
+    })));
+    if (point && e.points.includes(point)) {
+      pointRow.append(
+        labeled('Point time (s)',field(+(point[0]*duration()).toFixed(3),duration(),.001,n=>{
+          point[0]=n/duration();
+          e.points.sort((a,b)=>a[0]-b[0]);
+        })),
+        labeled('Point level (%)',field(Math.round(point[1]*100),100,1,n=>point[1]=n/100)),
+        button('Delete point',()=>change(()=>e.points.splice(e.points.indexOf(point),1))));
+    }
+    band.append(pointRow);
+    bindLane(canvas,e);
+    host.append(band);
+    drawWave(canvas,e);
+  });
+}
+function bindLane(canvas,e) {
+  let gesture;
+  function xy(event) {
+    const bounds=canvas.getBoundingClientRect();
+    return [clamp((event.clientX-bounds.left)/bounds.width),
+      clamp(1-(event.clientY-bounds.top-7)/(bounds.height-14))];
+  }
+  canvas.onpointerdown=event=>{
+    if (!available() || gesture || event.button!==0) return;
+    const [x,y]=xy(event), w=canvas.clientWidth;
+    let key=null;
+    if (e.name==='Ghost Whisper' && event.offsetY<16) {
+      if (Math.abs(x-e.start)*w<12) key='start';
+      if (Math.abs(x-e.end)*w<12) key='end';
+    }
+    const before=clone(effects);
+    let point;
+    if (!key) {
+      point=e.points.find(p=>Math.abs(p[0]-x)*w<11 && Math.abs(p[1]-y)*(canvas.clientHeight-14)<12);
+      if (!point) {point=[x,y];e.points.push(point);e.points.sort((a,b)=>a[0]-b[0]);}
+      selectedPoint.set(e,point);
+    }
+    gesture={before,key,point,id:event.pointerId};
+    canvas.setPointerCapture(event.pointerId);
+    drawWave(canvas,e);
+  };
+  canvas.onpointermove=event=>{
+    if (gesture?.id!==event.pointerId) return;
+    const [x,y]=xy(event);
+    if (gesture.key==='start') e.start=Math.min(e.end,x);
+    else if (gesture.key==='end') e.end=Math.max(e.start,x);
+    else {
+      gesture.point[0]=x;gesture.point[1]=y;
+      e.points.sort((a,b)=>a[0]-b[0]);
+    }
+    drawWave(canvas,e);
+    scheduleRender();
+  };
+  canvas.onpointerup=canvas.onpointercancel=event=>{
+    if (gesture?.id!==event.pointerId) return;
+    const {before}=gesture;
+    gesture=null;
+    commit(before,false);
+    drawEffects();
+  };
+}
+$('add').onclick=() => change(()=>{
+  const name=$('preset').value;
+  effects.push({name,enabled:true,chain:false,amount:defaults[presets.indexOf(name)],
+    start:.68,end:1,fade:.1,points:[]});
+});
+$('undo').onclick=()=>travel(history,future);
+$('redo').onclick=()=>travel(future,history);
+window.addEventListener('resize',()=>{
+  drawWave($('wave'));
+  document.querySelectorAll('.lane').forEach((lane,index)=>drawWave(lane,effects[index]));
+});
+(async()=>{
+  drawWave($('wave'));
+  requestAnimationFrame(tick);
+  loading=true;
+  updateControls();
+  try {
+    storage=await openStorage();
+    storage.onversionchange=()=>storage.close();
+    const project=await disk('readonly',store=>store.get('latest'));
+    if (project) {
+      await install(project.bytes,project.clipName,validateEffects(project.effects));
+      status('Restored your last project.');
+    }
+  } catch (error) {
+    console.error(error);
+    status('Could not restore a project. You can record, import audio, or open a project file.');
+  } finally {
+    loading=false;
+    updateControls();
+  }
+})();
+</script>
+</body>
+</html>
