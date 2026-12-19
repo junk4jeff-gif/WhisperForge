@@ -60,7 +60,7 @@ const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const presets = ['Ghost Whisper','Haunted Room','Broken Radio','Creature Voice'];
 const colors = ['#a292ff','#6fd0c0','#f6c987','#ff9b8e'];
 const defaults = [0.85, 0.45, 0.7, 0.7];
-const newEffect = (name, enabled) => ({name, enabled, chain:false, amount:defaults[presets.indexOf(name)], start:0, end:1, rs:.68, re:1, breathy:.5, hollow:.5, distant:0, decay:.5, size:.5, tone:.5, dropout:.5, staticLevel:.5, bandwidth:.5, drive:.5, depth:.5, detune:.5, grain:.5, fade:.04, points:[]});
+const newEffect = (name, enabled) => ({name, enabled, chain:false, amount:defaults[presets.indexOf(name)], start:0, end:1, rs:.68, re:1, breathy:.5, hollow:.5, distant:0, decay:.5, size:.5, tone:.5, dropout:.5, staticLevel:.5, bandwidth:.5, drive:.5, depth:.5, detune:.5, grain:.5, clarity:1, fade:.04, points:[]});
 let ac, audio, bytes, clipName, effects = [], history = [], future = [];
 let player, playingFrom, position = 0, rendered, renderTimer, recorder, loading = false;
 let original = false, saveQueue = Promise.resolve(), storage;
@@ -73,7 +73,7 @@ const hauntTail = e => Math.min(6, Math.max(.8, 1.8*Math.log(.63)/Math.log(haunt
 const tailNeeded = () => effects.reduce((m,e) => e.enabled && e.name==='Haunted Room' ? Math.max(m,hauntTail(e)) : m, 0);
 let lastTail = 0;
 const settingDefs = {
-  'Ghost Whisper': [['breathy','Breathy'],['hollow','Hollow'],['distant','Distant']],
+  'Ghost Whisper': [['breathy','Breathy'],['hollow','Hollow'],['distant','Distant'],['clarity','Reveal clarity']],
   'Haunted Room': [['decay','Decay'],['size','Room size'],['tone','Tone']],
   'Broken Radio': [['dropout','Dropouts'],['staticLevel','Static'],['bandwidth','Bandwidth'],['drive','Drive']],
   'Creature Voice': [['depth','Depth'],['detune','Detune'],['grain','Grain']]
@@ -154,7 +154,7 @@ function validateEffects(list) {
     const start = number(e.start, 0);
     return {
       name:e.name, enabled:e.enabled !== false, chain:e.chain === true,
-      amount:number(e.amount, .75), start, end:clamp(number(e.end, 1), start), rs:clamp(number(e.rs,.68),start), re:clamp(number(e.re,1),start), breathy:clamp(number(e.breathy,.5)), hollow:clamp(number(e.hollow,.5)), distant:clamp(number(e.distant,0)), decay:clamp(number(e.decay,.5)), size:clamp(number(e.size,.5)), tone:clamp(number(e.tone,.5)), dropout:clamp(number(e.dropout,.5)), staticLevel:clamp(number(e.staticLevel,.5)), bandwidth:clamp(number(e.bandwidth,.5)), drive:clamp(number(e.drive,.5)), depth:clamp(number(e.depth,.5)), detune:clamp(number(e.detune,.5)), grain:clamp(number(e.grain,.5)),
+      amount:number(e.amount, .75), start, end:clamp(number(e.end, 1), start), rs:clamp(number(e.rs,.68),start), re:clamp(number(e.re,1),start), breathy:clamp(number(e.breathy,.5)), hollow:clamp(number(e.hollow,.5)), distant:clamp(number(e.distant,0)), decay:clamp(number(e.decay,.5)), size:clamp(number(e.size,.5)), tone:clamp(number(e.tone,.5)), dropout:clamp(number(e.dropout,.5)), staticLevel:clamp(number(e.staticLevel,.5)), bandwidth:clamp(number(e.bandwidth,.5)), drive:clamp(number(e.drive,.5)), depth:clamp(number(e.depth,.5)), detune:clamp(number(e.detune,.5)), grain:clamp(number(e.grain,.5)), clarity:clamp(number(e.clarity,1)),
       fade:number(e.fade,.04), points:Array.isArray(e.points) ? e.points.map(p =>
         [number(p?.[0],0), number(p?.[1],1)]).sort((a,b) => a[0]-b[0]) : []
     };
@@ -339,7 +339,7 @@ function envelope(effect, frames, dryLength, sr) {
       if (effect.name==='Ghost Whisper' && effect.re>effect.rs) {
         const T = .25*sr, a = effect.rs*last, b = effect.re*last;
         const up = effect.rs<=0 ? 1 : clamp((n-(a-T))/T), down = effect.re>=1 ? 1 : clamp((b+T-n)/T);
-        amount *= 1-Math.min(up,down);
+        amount *= 1-Math.min(up,down)*(effect.clarity ?? 1);
       }
     }
     level[i] = amount*effect.amount;
@@ -402,6 +402,15 @@ function apply(effect, source, target, level, sr, channel) {
   const hi = alpha(radio ? 430*Math.pow(.5,2*(bw-.5)) : 430);
   const echo = new Float32Array(Math.max(1,Math.round(.11*sr))), air = alpha(1500);
   let nl = 0, ek = 0;
+  const NB = 14, B0 = new Float64Array(NB), A1 = new Float64Array(NB), A2 = new Float64Array(NB), W = new Float64Array(NB);
+  const ax1 = new Float64Array(NB), ax2 = new Float64Array(NB), ay1 = new Float64Array(NB), ay2 = new Float64Array(NB);
+  const sx1 = new Float64Array(NB), sx2 = new Float64Array(NB), sy1 = new Float64Array(NB), sy2 = new Float64Array(NB), env = new Float64Array(NB);
+  const ea = alpha(40), pa = alpha(8), ga = alpha(5);
+  let inP = 0, outP = 0, vg = 1;
+  if (ghost) for (let k=0;k<NB;k++) {
+    const f = 120*Math.pow(Math.min(7500,.45*sr)/120, k/(NB-1)), w0 = 2*Math.PI*f/sr, al = Math.sin(w0)/6, a0 = 1+al;
+    B0[k] = al/a0; A1[k] = -2*Math.cos(w0)/a0; A2[k] = (1-al)/a0; W[k] = Math.pow(f/1000, -(gh-.5)*2);
+  }
   let dropout=0, radioGain=1;
   for (let i=0;i<frames;i++) {
     const input=source[i] || 0;
@@ -412,7 +421,19 @@ function apply(effect, source, target, level, sr, channel) {
       peak=Math.max(Math.abs(input),peak*.9994);
       if (ghost) {
         nl += air*(grit-nl);
-        wet=.3*low+(Math.abs(grit)>1-.048*gb ? grit*peak*.18*(.4+1.2*gb) : 0)+(grit-nl)*peak*.14*gb;
+        let voc = 0;
+        for (let b=0;b<NB;b++) {
+          const y = B0[b]*(input-ax2[b]) - A1[b]*ay1[b] - A2[b]*ay2[b];
+          ax2[b] = ax1[b]; ax1[b] = input; ay2[b] = ay1[b]; ay1[b] = y;
+          env[b] += ea*(Math.abs(y)-env[b]);
+          const z = B0[b]*(grit-sx2[b]) - A1[b]*sy1[b] - A2[b]*sy2[b];
+          sx2[b] = sx1[b]; sx1[b] = grit; sy2[b] = sy1[b]; sy1[b] = z;
+          voc += env[b]*z*W[b];
+        }
+        inP += pa*(input*input-inP);
+        outP += pa*(voc*voc-outP);
+        vg += ga*(Math.min(300,Math.sqrt(inP/(outP+1e-12)))-vg);
+        wet = voc*vg*.8+(Math.abs(grit)>1-.048*gb ? grit*peak*.1*(.4+1.2*gb) : 0)+(grit-nl)*peak*.1*gb;
         const echoed = echo[ek];
         echo[ek] = wet*.9+echoed*.4;
         ek = (ek+1)%echo.length;
