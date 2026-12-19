@@ -15,6 +15,8 @@
 .rl{position:absolute;left:12px;right:12px;overflow:hidden;white-space:nowrap;font-size:12px;font-weight:700;color:#161026;line-height:20px;pointer-events:none}
 .eh{position:absolute;top:-3px;bottom:-3px;width:22px;cursor:ew-resize;touch-action:none;z-index:1}.eh.l{left:-11px}.eh.r{right:-11px}
 .eh::after{content:"";position:absolute;left:9px;width:4px;top:6px;bottom:6px;border-radius:2px;background:#fff}
+.rv{position:absolute;top:0;bottom:0;border-radius:5px;pointer-events:none}.eh.i{left:auto}.eh.i::after{background:#161026;border:1px solid #fff}
+.pillwrap{flex:1 1 340px}.more{padding:4px 14px}
 .pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .pill{flex:1 1 340px;display:flex;align-items:center;gap:8px;border:1px solid var(--edge);border-left:6px solid;border-radius:999px;background:var(--panel);padding:8px 12px}
 .pill.off{opacity:.6}.pill input[type=range]{flex:1;min-width:60px}.pill button{padding:5px 8px}
@@ -26,7 +28,7 @@
   <button id="record">Record</button><button id="import">Import audio</button>
   <input id="audioFile" type="file" accept="audio/*,.wav,.ogg,.m4a,.mp3,.aiff,.webm,.flac" hidden>
   <span class="grow"></span>
-  <button id="open">Open project</button><button id="save" disabled>Save project</button>
+  <button id="open">Open project</button><button id="save" disabled>Save project</button><button id="new" disabled>New</button>
   <input id="projectFile" type="file" accept=".whisper,application/octet-stream" hidden>
   <button id="export" class="primary" disabled>Export WAV</button>
 </div>
@@ -43,6 +45,7 @@
     <input id="seek" class="grow" type="range" min="0" max="1" value="0" step="any" aria-label="Playback position" disabled>
     <button id="undo" disabled>Undo</button><button id="redo" disabled>Redo</button>
   </div>
+  <div class="group bar"><label>Volume <input id="vol" type="range" min="100" max="800" value="100" disabled><output id="volout">100%</output></label><button id="maxvol" disabled>Max</button></div>
 </section>
 <section aria-labelledby="effectsHeading">
   <div class="group"><h2 id="effectsHeading" class="grow">Effects</h2>
@@ -57,17 +60,17 @@ const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const presets = ['Ghost Whisper','Haunted Room','Broken Radio','Creature Voice'];
 const colors = ['#a292ff','#6fd0c0','#f6c987','#ff9b8e'];
 const defaults = [0.85, 0.45, 0.7, 0.7];
-const newEffect = (name, enabled) => ({name, enabled, chain:false, amount:defaults[presets.indexOf(name)], start:0, end:1, fade:.04, points:[]});
+const newEffect = (name, enabled) => ({name, enabled, chain:false, amount:defaults[presets.indexOf(name)], start:0, end:1, rs:.68, re:1, fade:.04, points:[]});
 let ac, audio, bytes, clipName, effects = [], history = [], future = [];
 let player, playingFrom, position = 0, rendered, renderTimer, recorder, loading = false;
 let original = false, saveQueue = Promise.resolve(), storage;
-let trimStart = 0, trimEnd = 0;
+let trimStart = 0, trimEnd = 0, gain = 1;
 const status = msg => $('status').textContent = msg;
 const TAIL = 1.8;
 const D = () => audio?.duration || 0, M = () => Math.max(D()*.08, effects.some(e => e.enabled && e.name==='Haunted Room') ? TAIL : 0), span = () => D()+2*M();
 const pct = t => (t+M())/span()*100;
 const duration = () => audio ? trimEnd-trimStart : 0;
-const state = () => clone({effects, trimStart, trimEnd});
+const state = () => clone({effects, trimStart, trimEnd, gain});
 const clone = value => structuredClone(value);
 const available = () => audio && !loading && !recorder;
 const context = () => ac ||= new AudioContext();
@@ -91,7 +94,7 @@ function disk(mode, action) {
 function autosave() {
   if (!audio) return;
   if (!storage) return status('Browser autosave is unavailable. Use Save project to keep your edits.');
-  const current = { bytes, clipName, effects: clone(effects), trimStart, trimEnd };
+  const current = { bytes, clipName, effects: clone(effects), trimStart, trimEnd, gain };
   saveQueue = saveQueue.catch(() => {}).then(() =>
     disk('readwrite', store => store.put(current, 'latest'))
   ).then(() => {
@@ -99,8 +102,9 @@ function autosave() {
   }).catch(() => status('Autosave failed. Use Save project to keep your edits.'));
 }
 function updateControls() {
-  for (const id of ['save','export','play','stop','seek','addfx']) $(id).disabled = !available();
+  for (const id of ['save','export','play','stop','seek','addfx','vol','maxvol']) $(id).disabled = !available();
   $('open').disabled = $('import').disabled = loading || !!recorder;
+  $('new').disabled = !audio || loading || !!recorder;
   $('record').disabled = loading;
   $('undo').disabled = !available() || !history.length;
   $('redo').disabled = !available() || !future.length;
@@ -124,7 +128,7 @@ function travel(from, to) {
   if (!available() || !from.length) return;
   to.push(state());
   const s = from.pop();
-  effects = s.effects; trimStart = s.trimStart; trimEnd = s.trimEnd;
+  effects = s.effects; trimStart = s.trimStart; trimEnd = s.trimEnd; gain = s.gain ?? 1;
   drawUI();
   scheduleRender();
   updateControls();
@@ -139,20 +143,21 @@ function validateEffects(list) {
     const start = number(e.start, 0);
     return {
       name:e.name, enabled:e.enabled !== false, chain:e.chain === true,
-      amount:number(e.amount, .75), start, end:clamp(number(e.end, 1), start),
+      amount:number(e.amount, .75), start, end:clamp(number(e.end, 1), start), rs:clamp(number(e.rs,.68),start), re:clamp(number(e.re,1),start),
       fade:number(e.fade,.04), points:Array.isArray(e.points) ? e.points.map(p =>
         [number(p?.[0],0), number(p?.[1],1)]).sort((a,b) => a[0]-b[0]) : []
     };
   });
 }
-async function install(blob, name, list = [], trim) {
+async function install(blob, name, list = [], trim, vol) {
   const decoded = await context().decodeAudioData(await blob.arrayBuffer());
   pause();
   clearTimeout(renderTimer);
   audio = decoded;
   bytes = blob;
   clipName = name;
-  effects = list.length ? list : presets.map(p => newEffect(p, false));
+  effects = list;
+  gain = Number.isFinite(vol) && vol > 0 ? Math.min(vol,8) : 1;
   trimStart = Number.isFinite(trim?.[0]) ? trim[0] : 0;
   trimEnd = Number.isFinite(trim?.[1]) && trim[1] > trimStart ? trim[1] : decoded.duration;
   history = [];
@@ -192,7 +197,7 @@ listenFile('projectFile', async file => {
   if (size === 0 || size > file.size - 4) throw Error('Invalid project header');
   const data = JSON.parse(await file.slice(4,4+size).text());
   if (data.format !== 'Whisperforge 1' || typeof data.name !== 'string') throw Error('Invalid project');
-  await install(file.slice(4+size), data.name, validateEffects(data.effects), data.trim);
+  await install(file.slice(4+size), data.name, validateEffects(data.effects), data.trim, data.gain);
 });
 $('import').onclick = () => $('audioFile').click();
 $('open').onclick = () => $('projectFile').click();
@@ -251,7 +256,7 @@ function download(blob, name) {
 }
 function fileName() { return clipName.replace(/\.[^.]+$/, '') || 'whisperforge'; }
 $('save').onclick = () => {
-  const header = new TextEncoder().encode(JSON.stringify({format:'Whisperforge 1', name:clipName, effects, trim:[trimStart, trimEnd]}));
+  const header = new TextEncoder().encode(JSON.stringify({format:'Whisperforge 1', name:clipName, effects, trim:[trimStart, trimEnd], gain}));
   const size = new Uint8Array(4);
   new DataView(size.buffer).setUint32(0, header.length, true);
   download(new Blob([size, header, bytes], {type:'application/octet-stream'}), fileName()+'.whisper');
@@ -319,6 +324,11 @@ function envelope(effect, frames, dryLength, sr) {
       const from = effect.start===0 ? 1 : clamp((n-effect.start*last+fade)/Math.max(1,fade));
       const to = effect.end===1 ? 1 : clamp((effect.end*last+fade-n)/Math.max(1,fade));
       amount *= Math.min(from,to);
+      if (effect.name==='Ghost Whisper' && effect.re>effect.rs) {
+        const T = .25*sr, a = effect.rs*last, b = effect.re*last;
+        const up = effect.rs<=0 ? 1 : clamp((n-(a-T))/T), down = effect.re>=1 ? 1 : clamp((b+T-n)/T);
+        amount *= 1-Math.min(up,down);
+      }
     }
     level[i] = amount*effect.amount;
   }
@@ -430,6 +440,10 @@ function windowed(buf) {
   const from = Math.max(0, off), to = Math.min(buf.length, off+n);
   if (to > from) for (let c=0; c<buf.numberOfChannels; c++)
     out.getChannelData(c).set(buf.getChannelData(c).subarray(from, to), from-off);
+  if (gain !== 1) for (let c=0; c<out.numberOfChannels; c++) {
+    const d = out.getChannelData(c);
+    for (let i=0; i<d.length; i++) d[i] *= gain;
+  }
   return out;
 }
 function playbackPosition() { return player ? position+ac.currentTime-playingFrom : position; }
@@ -477,7 +491,9 @@ function scheduleRender() {
 $('play').onclick=async () => {
   if (player) return pause();
   try {
+    unlockAudio();
     await context().resume();
+    if (ac.state !== 'running') { status('Audio is blocked by the browser. Tap Play again.'); return; }
     if (!player && available()) start();
   } catch (error) { console.error(error); status('Could not preview this clip.'); }
 };
@@ -641,25 +657,37 @@ function drawRibs() {
   host.replaceChildren();
   effects.forEach(e => {
     if (!e.enabled) return;
-    const row = element('div','','rib'), bar = element('div','','rb');
+    const ghost = e.name === 'Ghost Whisper';
+    const row = element('div','','rib'), bar = element('div','','rb'), rv = element('div','','rv');
     bar.style.background = colors[presets.indexOf(e.name)];
+    const inner = {rs: element('div','','eh i'), re: element('div','','eh i')};
     const place = () => {
-      bar.style.left = pct(e.start*d)+'%';
-      bar.style.width = (pct(e.end*d)-pct(e.start*d))+'%';
+      const a = pct(e.start*d), w = pct(e.end*d)-a;
+      bar.style.left = a+'%'; bar.style.width = w+'%';
+      if (!ghost) return;
+      const span = Math.max(e.end-e.start,1e-6), f = x => (x-e.start)/span*100;
+      const rl = Math.max(e.start, e.rs-.25/d);
+      rv.style.left = f(rl)+'%'; rv.style.width = Math.max(0,f(e.re)-f(rl))+'%';
+      rv.style.background = 'linear-gradient(90deg,transparent,#ffffff66 '+((e.rs-rl)/Math.max(e.re-rl,1e-6)*100)+'%)';
+      inner.rs.style.left = 'calc('+f(e.rs)+'% - 11px)';
+      inner.re.style.left = 'calc('+f(e.re)+'% - 11px)';
     };
-    place();
-    bar.append(element('span', e.name, 'rl'));
-    for (const key of ['start','end']) {
-      const handle = element('div','','eh '+(key==='start' ? 'l' : 'r'));
+    bar.append(rv, element('span', e.name, 'rl'));
+    for (const key of ghost ? ['start','end','rs','re'] : ['start','end']) {
+      const handle = inner[key] || element('div','','eh '+(key==='start' ? 'l' : 'r'));
       drag(handle, ev => {
         const f = clamp(timeAt(ev,row)/d);
         if (key==='start') e.start = Math.min(f, e.end-.01);
-        else e.end = Math.max(f, e.start+.01);
+        else if (key==='end') e.end = Math.max(f, e.start+.01);
+        else if (key==='rs') e.rs = clamp(f, e.start, e.re-.01);
+        else e.re = clamp(f, e.rs+.01, e.end);
+        if (ghost) { e.rs = clamp(e.rs, e.start, e.end); e.re = clamp(e.re, e.rs, e.end); }
         place();
         scheduleRender();
       });
       bar.append(handle);
     }
+    place();
     row.append(bar);
     host.append(row);
     items.push({row, bar, e});
@@ -682,24 +710,83 @@ function drawPills() {
     let initial;
     amount.oninput = () => { initial ||= state(); e.amount = +amount.value/100; scheduleRender(); };
     amount.onchange = () => { if (initial) commit(initial,false); initial = null; };
-    const mode = button(e.chain ? 'Chained' : 'Original', () => change(() => { e.chain = !e.chain; }));
-    mode.title = 'Process audio from the original recording or from the effects above';
-    const move = delta => change(() => {
-      const [cur] = effects.splice(i,1);
-      effects.splice(i+delta,0,cur);
+    const more = button('More', () => {
+      if (openMore.has(e)) openMore.delete(e); else openMore.add(e);
+      drawPills();
     });
-    pill.append(on, element('b',e.name), amount, mode,
-      button('▲',() => move(-1), i===0), button('▼',() => move(1), i===effects.length-1),
+    more.setAttribute('aria-expanded', String(openMore.has(e)));
+    pill.append(on, element('b',e.name), amount, more,
       button('×',() => change(() => { effects.splice(i,1); syncTail(); })));
-    host.append(pill);
+    const wrap = element('div','','pillwrap');
+    wrap.append(pill);
+    if (openMore.has(e)) {
+      const panel = element('div','','group more');
+      const src = element('select');
+      src.append(new Option('Original recording','original'), new Option('Effects above','chain'));
+      src.value = e.chain ? 'chain' : 'original';
+      src.onchange = () => change(() => { e.chain = src.value==='chain'; }, false);
+      panel.append(labeled('Process audio from', src));
+      wrap.append(panel);
+    }
+    host.append(wrap);
   });
 }
-function drawUI() { drawWave($('wave')); drawTrim(); drawRibs(); drawPills(); }
+function syncVol() { $('vol').value = Math.round(gain*100); $('volout').textContent = Math.round(gain*100)+'%'; }
+function drawUI() { drawWave($('wave')); drawTrim(); drawRibs(); drawPills(); syncVol(); }
+let volStart;
+$('vol').oninput = () => {
+  volStart ||= state();
+  gain = $('vol').value/100;
+  $('volout').textContent = $('vol').value+'%';
+  scheduleRender();
+};
+$('vol').onchange = () => { if (volStart) commit(volStart,false); volStart = null; };
+$('maxvol').onclick = () => {
+  if (!available()) return;
+  const before = state();
+  gain = 1;
+  const out = windowed(original ? audio : render());
+  let peak = 0;
+  for (let c=0; c<out.numberOfChannels; c++) for (const v of out.getChannelData(c)) peak = Math.max(peak, Math.abs(v));
+  gain = Math.min(8, .97/Math.max(peak,.001));
+  syncVol();
+  commit(before,false);
+};
+let silent;
+function unlockAudio() {
+  if (silent) return;
+  const v = new DataView(new ArrayBuffer(46));
+  const w = (o,t) => [...t].forEach((c,i) => v.setUint8(o+i,c.charCodeAt(0)));
+  w(0,'RIFF'); v.setUint32(4,38,true); w(8,'WAVE'); w(12,'fmt '); v.setUint32(16,16,true);
+  v.setUint16(20,1,true); v.setUint16(22,1,true); v.setUint32(24,8000,true); v.setUint32(28,16000,true);
+  v.setUint16(32,2,true); v.setUint16(34,16,true); w(36,'data'); v.setUint32(40,2,true);
+  silent = new Audio(URL.createObjectURL(new Blob([v.buffer],{type:'audio/wav'})));
+  silent.loop = true;
+  silent.play().catch(() => {});
+}
+const openMore = new WeakSet();
 
 $('addfx').onchange = () => {
   const name = $('addfx').value;
   $('addfx').value = '';
   if (name && available()) change(() => { effects.push(newEffect(name,true)); syncTail(); });
+};
+$('new').onclick = async () => {
+  if (!audio || !window.confirm('Start a new clip? Unsaved changes to this clip will be lost.')) return;
+  pause();
+  clearTimeout(renderTimer);
+  audio = null; bytes = null; clipName = null;
+  effects = []; history = []; future = [];
+  trimStart = 0; trimEnd = 0; gain = 1;
+  position = 0; rendered = null; original = false;
+  $('original').setAttribute('aria-pressed','false');
+  $('clip').textContent = 'Audio clip';
+  drawUI();
+  updateControls();
+  status('Record or import an audio clip.');
+  if (storage) {
+    saveQueue = saveQueue.catch(() => {}).then(() => disk('readwrite', store => store.delete('latest'))).catch(() => {});
+  }
 };
 $('undo').onclick=()=>travel(history,future);
 $('redo').onclick=()=>travel(future,history);
@@ -714,7 +801,7 @@ window.addEventListener('resize',()=>drawWave($('wave')));
     storage.onversionchange=()=>storage.close();
     const project=await disk('readonly',store=>store.get('latest'));
     if (project) {
-      await install(project.bytes,project.clipName,validateEffects(project.effects),[project.trimStart,project.trimEnd]);
+      await install(project.bytes,project.clipName,validateEffects(project.effects),[project.trimStart,project.trimEnd],project.gain);
       status('Restored your last project.');
     }
   } catch (error) {
