@@ -3,14 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Whisperforge</title>
+<title>Whisperforge v1.2</title>
 <style>
 :root{color-scheme:dark;--bg:#11131a;--panel:#1a1e29;--edge:#353d50;--ink:#f2f4ff;--muted:#b1b9cc;--accent:#bbadff;--wave:#a292ff;--play:#f6c987}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:clamp(16px,4vw,48px)}h1{margin:0 0 16px;font-size:clamp(30px,6vw,52px);letter-spacing:-.065em}h2{font-size:17px;margin:0}p{margin:8px 0}.group{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.grow{flex:1}.panel,details{border:1px solid var(--edge);border-radius:12px;background:var(--panel);padding:14px;margin:12px 0}.timeline{position:relative;margin-top:12px}.time{font-variant-numeric:tabular-nums;color:var(--muted);margin-left:auto}button,select,input{font:inherit}button,select,input[type=number]{background:#252a39;color:var(--ink);border:1px solid #49536a;border-radius:7px;padding:7px 10px}button{cursor:pointer}button:focus-visible,canvas:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:disabled{opacity:.45;cursor:default}button.primary{background:var(--accent);color:#161026;border-color:transparent;font-weight:700}button[aria-pressed=true]{border-color:var(--play);color:var(--play)}input[type=range],input[type=checkbox]{accent-color:var(--accent)}input[type=range]{max-width:100%}input[type=number]{width:6.1em}label{display:inline-flex;gap:7px;align-items:center;flex-wrap:wrap}canvas{width:100%;height:118px;display:block;border-radius:6px;background:#121622;touch-action:none}.lane{height:87px;cursor:crosshair}.cursor{position:absolute;top:0;bottom:0;background:var(--play);width:1px;pointer-events:none}.summary{cursor:pointer;font-weight:700}.help,#status{color:var(--muted);font-size:13px}.bar{margin-top:10px}.recording{color:#ffadac}
+.shade{position:absolute;top:0;left:0;height:118px;background:#0b0d14b8;pointer-events:none}
+.th{position:absolute;top:0;height:118px;width:18px;margin-left:-9px;cursor:ew-resize;touch-action:none;z-index:2}
+.th::after{content:"";position:absolute;left:8px;top:0;bottom:0;width:2px;background:var(--play)}
+.rib{position:relative;height:26px;margin-top:4px;background:#121622;border-radius:6px;transition:transform .12s}
+.rb{position:absolute;top:3px;bottom:3px;border-radius:5px;touch-action:none;cursor:grab}
+.rl{position:absolute;left:12px;right:12px;overflow:hidden;white-space:nowrap;font-size:12px;font-weight:700;color:#161026;line-height:20px;pointer-events:none}
+.eh{position:absolute;top:-3px;bottom:-3px;width:22px;cursor:ew-resize;touch-action:none;z-index:1}.eh.l{left:-11px}.eh.r{right:-11px}
+.eh::after{content:"";position:absolute;left:9px;width:4px;top:6px;bottom:6px;border-radius:2px;background:#fff}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.pill{flex:1 1 340px;display:flex;align-items:center;gap:8px;border:1px solid var(--edge);border-left:6px solid;border-radius:999px;background:var(--panel);padding:8px 12px}
+.pill.off{opacity:.6}.pill input[type=range]{flex:1;min-width:60px}.pill button{padding:5px 8px}
 </style>
 </head>
 <body><main>
-<h1>Whisperforge</h1>
+<h1>Whisperforge v1.2</h1>
 <div class="group">
   <button id="record">Record</button><button id="import">Import audio</button>
   <input id="audioFile" type="file" accept="audio/*,.wav,.ogg,.m4a,.mp3,.aiff,.webm,.flac" hidden>
@@ -22,7 +33,10 @@
 <p id="status" role="status">Record or import an audio clip.</p>
 <section class="panel" aria-labelledby="clip">
   <div class="group"><h2 id="clip">Audio clip</h2><span id="clock" class="time">0.00 / 0.00 s</span></div>
-  <div class="timeline"><canvas id="wave" aria-label="Audio waveform"></canvas><div class="cursor"></div></div>
+  <div class="timeline"><canvas id="wave" aria-label="Audio waveform"></canvas>
+    <div id="shL" class="shade"></div><div id="shR" class="shade"></div>
+    <div id="thL" class="th" title="Trim start"></div><div id="thR" class="th" title="Trim end"></div>
+    <div id="ribs"></div><div class="cursor"></div></div>
   <div class="group bar">
     <button id="play" disabled>Play</button><button id="stop" disabled>Stop</button>
     <button id="original" aria-pressed="false">Original</button>
@@ -32,24 +46,28 @@
 </section>
 <section aria-labelledby="effectsHeading">
   <div class="group"><h2 id="effectsHeading" class="grow">Effects</h2>
-    <select id="preset" aria-label="Effect preset">
-      <option>Ghost Whisper</option><option>Haunted Room</option><option>Broken Radio</option><option>Creature Voice</option>
-    </select><button id="add" disabled>Add effect</button>
-  </div>
-  <div id="effects"></div>
+    <select id="addfx" aria-label="Add effect" disabled><option value="">+ Add effect</option><option>Ghost Whisper</option><option>Haunted Room</option><option>Broken Radio</option><option>Creature Voice</option></select></div>
+  <div id="pills" class="pills"></div>
 </section>
 </main>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
-const presets = Array.from($('preset').options, option => option.value);
+const presets = ['Ghost Whisper','Haunted Room','Broken Radio','Creature Voice'];
+const colors = ['#a292ff','#6fd0c0','#f6c987','#ff9b8e'];
 const defaults = [0.85, 0.45, 0.7, 0.7];
+const newEffect = (name, enabled) => ({name, enabled, chain:false, amount:defaults[presets.indexOf(name)], start:0, end:1, fade:.04, points:[]});
 let ac, audio, bytes, clipName, effects = [], history = [], future = [];
 let player, playingFrom, position = 0, rendered, renderTimer, recorder, loading = false;
 let original = false, saveQueue = Promise.resolve(), storage;
+let trimStart = 0, trimEnd = 0;
 const status = msg => $('status').textContent = msg;
-const duration = () => audio?.duration || 0;
+const TAIL = 1.8;
+const D = () => audio?.duration || 0, M = () => Math.max(D()*.08, effects.some(e => e.enabled && e.name==='Haunted Room') ? TAIL : 0), span = () => D()+2*M();
+const pct = t => (t+M())/span()*100;
+const duration = () => audio ? trimEnd-trimStart : 0;
+const state = () => clone({effects, trimStart, trimEnd});
 const clone = value => structuredClone(value);
 const available = () => audio && !loading && !recorder;
 const context = () => ac ||= new AudioContext();
@@ -73,7 +91,7 @@ function disk(mode, action) {
 function autosave() {
   if (!audio) return;
   if (!storage) return status('Browser autosave is unavailable. Use Save project to keep your edits.');
-  const current = { bytes, clipName, effects: clone(effects) };
+  const current = { bytes, clipName, effects: clone(effects), trimStart, trimEnd };
   saveQueue = saveQueue.catch(() => {}).then(() =>
     disk('readwrite', store => store.put(current, 'latest'))
   ).then(() => {
@@ -81,32 +99,33 @@ function autosave() {
   }).catch(() => status('Autosave failed. Use Save project to keep your edits.'));
 }
 function updateControls() {
-  for (const id of ['save','export','play','stop','seek','add']) $(id).disabled = !available();
+  for (const id of ['save','export','play','stop','seek','addfx']) $(id).disabled = !available();
   $('open').disabled = $('import').disabled = loading || !!recorder;
   $('record').disabled = loading;
   $('undo').disabled = !available() || !history.length;
   $('redo').disabled = !available() || !future.length;
 }
 function commit(before, redraw = true) {
-  if (JSON.stringify(before) === JSON.stringify(effects)) return;
+  if (JSON.stringify(before) === JSON.stringify(state())) return;
   history.push(before);
   if (history.length > 80) history.shift();
   future = [];
-  if (redraw) drawEffects();
+  if (redraw) drawUI();
   scheduleRender();
   updateControls();
   autosave();
 }
 function change(fn, redraw = true) {
-  const before = clone(effects);
+  const before = state();
   fn();
   commit(before, redraw);
 }
 function travel(from, to) {
   if (!available() || !from.length) return;
-  to.push(clone(effects));
-  effects = from.pop();
-  drawEffects();
+  to.push(state());
+  const s = from.pop();
+  effects = s.effects; trimStart = s.trimStart; trimEnd = s.trimEnd;
+  drawUI();
   scheduleRender();
   updateControls();
   autosave();
@@ -117,30 +136,31 @@ function validateEffects(list) {
   const number = (n, fallback) => Number.isFinite(n) ? clamp(n) : fallback;
   return list.map(e => {
     if (!e || !presets.includes(e.name)) throw Error('Unknown effect');
-    const start = number(e.start, .68);
+    const start = number(e.start, 0);
     return {
       name:e.name, enabled:e.enabled !== false, chain:e.chain === true,
       amount:number(e.amount, .75), start, end:clamp(number(e.end, 1), start),
-      fade:number(e.fade,.1), points:Array.isArray(e.points) ? e.points.map(p =>
+      fade:number(e.fade,.04), points:Array.isArray(e.points) ? e.points.map(p =>
         [number(p?.[0],0), number(p?.[1],1)]).sort((a,b) => a[0]-b[0]) : []
     };
   });
 }
-async function install(blob, name, list = []) {
+async function install(blob, name, list = [], trim) {
   const decoded = await context().decodeAudioData(await blob.arrayBuffer());
   pause();
   clearTimeout(renderTimer);
   audio = decoded;
   bytes = blob;
   clipName = name;
-  effects = list;
+  effects = list.length ? list : presets.map(p => newEffect(p, false));
+  trimStart = Number.isFinite(trim?.[0]) ? trim[0] : 0;
+  trimEnd = Number.isFinite(trim?.[1]) && trim[1] > trimStart ? trim[1] : decoded.duration;
   history = [];
   future = [];
   position = 0;
   rendered = null;
   $('clip').textContent = name;
-  drawWave($('wave'));
-  drawEffects();
+  drawUI();
   updateControls();
 }
 async function load(action) {
@@ -172,7 +192,7 @@ listenFile('projectFile', async file => {
   if (size === 0 || size > file.size - 4) throw Error('Invalid project header');
   const data = JSON.parse(await file.slice(4,4+size).text());
   if (data.format !== 'Whisperforge 1' || typeof data.name !== 'string') throw Error('Invalid project');
-  await install(file.slice(4+size), data.name, validateEffects(data.effects));
+  await install(file.slice(4+size), data.name, validateEffects(data.effects), data.trim);
 });
 $('import').onclick = () => $('audioFile').click();
 $('open').onclick = () => $('projectFile').click();
@@ -231,14 +251,14 @@ function download(blob, name) {
 }
 function fileName() { return clipName.replace(/\.[^.]+$/, '') || 'whisperforge'; }
 $('save').onclick = () => {
-  const header = new TextEncoder().encode(JSON.stringify({format:'Whisperforge 1', name:clipName, effects}));
+  const header = new TextEncoder().encode(JSON.stringify({format:'Whisperforge 1', name:clipName, effects, trim:[trimStart, trimEnd]}));
   const size = new Uint8Array(4);
   new DataView(size.buffer).setUint32(0, header.length, true);
   download(new Blob([size, header, bytes], {type:'application/octet-stream'}), fileName()+'.whisper');
 };
 $('export').onclick = () => {
   try {
-    const output = render();
+    const output = windowed(render());
     download(toWav(output), fileName()+'-fx.wav');
   } catch (error) {
     console.error(error);
@@ -294,11 +314,11 @@ function envelope(effect, frames, dryLength, sr) {
     const left = points[index], right = points[index+1];
     let amount = left?.[1] ?? 1;
     if (right && right[0]>left[0]) amount += (right[1]-amount)*clamp((x-left[0])/(right[0]-left[0]));
-    if (effect.name==='Ghost Whisper' && effect.end>effect.start) {
+    if (effect.end>effect.start) {
       const n = Math.min(i,last);
       const from = effect.start===0 ? 1 : clamp((n-effect.start*last+fade)/Math.max(1,fade));
       const to = effect.end===1 ? 1 : clamp((effect.end*last+fade-n)/Math.max(1,fade));
-      amount *= 1-Math.min(from,to);
+      amount *= Math.min(from,to);
     }
     level[i] = amount*effect.amount;
   }
@@ -404,6 +424,14 @@ function render() {
   return output;
 }
 
+function windowed(buf) {
+  const sr = buf.sampleRate, n = Math.max(1, Math.round(duration()*sr)), off = Math.round(trimStart*sr);
+  const out = context().createBuffer(buf.numberOfChannels, n, sr);
+  const from = Math.max(0, off), to = Math.min(buf.length, off+n);
+  if (to > from) for (let c=0; c<buf.numberOfChannels; c++)
+    out.getChannelData(c).set(buf.getChannelData(c).subarray(from, to), from-off);
+  return out;
+}
 function playbackPosition() { return player ? position+ac.currentTime-playingFrom : position; }
 function pause() {
   if (!player) return;
@@ -416,7 +444,7 @@ function pause() {
 }
 function start() {
   if (!audio) return;
-  const buffer=original ? audio : render();
+  const buffer=windowed(original ? audio : render());
   if (position>=buffer.duration) position=0;
   const node=context().createBufferSource();
   node.buffer=buffer;
@@ -466,18 +494,18 @@ function seekTo(p) {
   if (wasPlaying) start();
 }
 $('seek').oninput=() => seekTo(Number($('seek').value));
-$('wave').onclick=e => {if (audio) seekTo(e.offsetX/$('wave').clientWidth);};
+$('wave').onclick=e => {if (audio) seekTo(((e.offsetX/$('wave').clientWidth)*span()-M()-trimStart)/duration());};
 function tick() {
   const t=playbackPosition(), d=duration();
-  const x=d ? clamp(t/d) : 0;
   $('clock').textContent=t.toFixed(2)+' / '+d.toFixed(2)+' s';
-  $('seek').value=x;
-  document.querySelectorAll('.cursor').forEach(cursor => cursor.style.left=(x*100)+'%');
+  $('seek').value=d ? clamp(t/d) : 0;
+  const left=audio ? pct(trimStart+t)+'%' : '0%';
+  document.querySelectorAll('.cursor').forEach(c => c.style.left=left);
   requestAnimationFrame(tick);
 }
 
 const peakCache=new Map();
-function drawWave(canvas, effect=null) {
+function drawWave(canvas) {
   const w=canvas.clientWidth, h=canvas.clientHeight;
   if (!w || !h) return;
   const scale=window.devicePixelRatio || 1;
@@ -487,63 +515,32 @@ function drawWave(canvas, effect=null) {
   ctx.setTransform(scale,0,0,scale,0,0);
   ctx.clearRect(0,0,w,h);
   ctx.strokeStyle='#32394a';
-  ctx.beginPath();
-  ctx.moveTo(0,h/2);
-  ctx.lineTo(w,h/2);
-  ctx.stroke();
-  if (audio) {
-    const xSteps=Math.ceil(w);
-    const key=audio;
-    let cache=peakCache.get(key);
-    if (!cache) {
-      peakCache.clear();
-      cache=new Map();
-      peakCache.set(key,cache);
-    }
-    if (!cache.has(xSteps)) {
-      const data=audio.getChannelData(0);
-      const tops=new Float32Array(xSteps), bottoms=new Float32Array(xSteps);
-      for (let x=0;x<xSteps;x++) {
-        const first=Math.floor(x*data.length/xSteps), last=Math.floor((x+1)*data.length/xSteps);
-        for (let i=first;i<Math.max(first+1,last);i++) {
-          tops[x]=Math.max(tops[x],data[i]); bottoms[x]=Math.min(bottoms[x],data[i]);
-        }
+  ctx.beginPath(); ctx.moveTo(0,h/2); ctx.lineTo(w,h/2); ctx.stroke();
+  if (!audio) return;
+  const x0=M()/span()*w, ww=D()/span()*w, steps=Math.max(1,Math.ceil(ww));
+  ctx.strokeStyle='#49536a';
+  for (const x of [x0,x0+ww]) {ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.stroke();}
+  let cache=peakCache.get(audio);
+  if (!cache) {peakCache.clear(); cache=new Map(); peakCache.set(audio,cache);}
+  if (!cache.has(steps)) {
+    const data=audio.getChannelData(0);
+    const tops=new Float32Array(steps), bottoms=new Float32Array(steps);
+    for (let x=0;x<steps;x++) {
+      const first=Math.floor(x*data.length/steps), last=Math.floor((x+1)*data.length/steps);
+      for (let i=first;i<Math.max(first+1,last);i++) {
+        tops[x]=Math.max(tops[x],data[i]); bottoms[x]=Math.min(bottoms[x],data[i]);
       }
-      cache.set(xSteps,[tops,bottoms]);
     }
-    const [tops,bottoms]=cache.get(xSteps);
-    ctx.strokeStyle=effect?'#39354d':'#a292ff';
-    ctx.beginPath();
-    for (let x=0;x<xSteps;x++) {
-      ctx.moveTo(x+.5,h/2-tops[x]*h*.46);
-      ctx.lineTo(x+.5,h/2-bottoms[x]*h*.46);
-    }
-    ctx.stroke();
+    cache.set(steps,[tops,bottoms]);
   }
-  if (!effect) return;
-  const y=p => 7+(1-p)*(h-14);
-  if (effect.name==='Ghost Whisper' && effect.end>effect.start) {
-    ctx.fillStyle='#ffc57427';
-    ctx.fillRect(effect.start*w,0,(effect.end-effect.start)*w,h);
-    ctx.fillStyle='#f6c987';
-    for (const handle of [effect.start,effect.end]) {
-      ctx.fillRect(handle*w-1,0,2,h);
-      ctx.fillRect(clamp(handle*w-5,0,w-10),0,10,12);
-    }
-  }
-  ctx.strokeStyle='#bbadff';
-  ctx.lineWidth=2;
+  const [tops,bottoms]=cache.get(steps);
+  ctx.strokeStyle='#a292ff';
   ctx.beginPath();
-  ctx.moveTo(0,y(curveAt(effect.points,0)));
-  for (const [x,p] of effect.points) ctx.lineTo(x*w,y(p));
-  ctx.lineTo(w,y(curveAt(effect.points,1)));
-  ctx.stroke();
-  ctx.fillStyle='#e1d8ff';
-  for (const [x,p] of effect.points) {
-    ctx.beginPath();
-    ctx.arc(clamp(x*w,4,w-4),y(p),4,0,Math.PI*2);
-    ctx.fill();
+  for (let x=0;x<steps;x++) {
+    ctx.moveTo(x0+x+.5,h/2-tops[x]*h*.46);
+    ctx.lineTo(x0+x+.5,h/2-bottoms[x]*h*.46);
   }
+  ctx.stroke();
 }
 function element(tag, text='', className='') {
   const el=document.createElement(tag);
@@ -562,159 +559,151 @@ function labeled(label, input) {
   el.append(input);
   return el;
 }
-function field(value, max, step, update) {
-  const el=element('input');
-  Object.assign(el,{type:'number',min:0,max,value,step});
-  el.onchange=() => {
-    const n=el.valueAsNumber;
-    if (Number.isFinite(n)) change(() => update(clamp(n,0,max)));
-    else el.value=value;
+function drag(el, move) {
+  let g;
+  el.onpointerdown = e => {
+    if (!available() || e.button !== 0) return;
+    g = {before: state(), id: e.pointerId};
+    el.setPointerCapture(e.pointerId);
+    e.preventDefault();
   };
-  return el;
+  el.onpointermove = e => { if (g?.id === e.pointerId) move(e); };
+  el.onpointerup = el.onpointercancel = e => {
+    if (g?.id !== e.pointerId) return;
+    const before = g.before;
+    g = null;
+    commit(before);
+  };
 }
-const collapsed=new WeakSet();
-const selectedPoint=new WeakMap();
-function drawEffects() {
-  const host=$('effects');
-  host.replaceChildren();
-  effects.forEach((e,index) => {
-    const band=element('details');
-    band.open=!collapsed.has(e);
-    band.addEventListener('toggle',() => {
-      if (band.open) {collapsed.delete(e);drawWave(canvas,e);}
-      else collapsed.add(e);
-    });
-    band.append(element('summary',e.name,'summary'));
-    const row=element('div','','group bar');
-    const enabled=element('input');
-    enabled.type='checkbox';
-    enabled.checked=e.enabled;
-    enabled.onchange=() => change(() => e.enabled=enabled.checked,false);
-    const amount=element('input');
-    Object.assign(amount,{type:'range',min:0,max:100,value:Math.round(e.amount*100)});
-    const percent=element('output',amount.value+'%');
-    let initial;
-    amount.oninput=() => {
-      initial ||= clone(effects);
-      e.amount=+amount.value/100;
-      percent.textContent=amount.value+'%';
-      scheduleRender();
-    };
-    amount.onchange=() => {
-      if (initial) commit(initial,false);
-      initial=null;
-    };
-    const input=element('select');
-    input.append(new Option('Original recording','original'),new Option('Effects above','chain'));
-    input.value=e.chain?'chain':'original';
-    input.onchange=() => change(() => e.chain=input.value==='chain',false);
-    const move=delta => change(() => {
-      const [current]=effects.splice(index,1);
-      effects.splice(index+delta,0,current);
-    });
-    row.append(labeled('On',enabled),labeled('Amount',amount),percent,
-      labeled('Process audio from',input),element('span','','grow'),
-      button('Move up',()=>move(-1),index===0),
-      button('Move down',()=>move(1),index===effects.length-1),
-      button('Remove',()=>change(()=>effects.splice(index,1))));
-    band.append(row);
-    const timeline=element('div','','timeline');
-    const canvas=element('canvas','','lane');
-    canvas.setAttribute('aria-label',e.name+' automation timeline');
-    timeline.append(canvas,element('div','','cursor'));
-    band.append(timeline,element('p',
-      'Click to add an automation point. Drag it to set when the effect changes and by how much.',
-      'help'));
-    if (e.name==='Ghost Whisper') {
-      const region=element('div','','group bar');
-      const d=duration();
-      region.append(labeled('Reveal start (s)',field(+(e.start*d).toFixed(3),d,.001,
-        n=>e.start=Math.min(e.end,n/d))),labeled('Reveal end (s)',field(+(e.end*d).toFixed(3),d,.001,
-        n=>e.end=Math.max(e.start,n/d))),labeled('Fade (ms)',field(Math.round(e.fade*1000),1000,1,
-        n=>e.fade=n/1000)));
-      band.append(region);
-    }
-    const pointRow=element('div','','group bar');
-    const point=selectedPoint.get(e);
-    pointRow.append(button('Add point at playhead',() => change(() => {
-      const x=clamp(playbackPosition()/duration());
-      const newPoint=[x,curveAt(e.points,x)];
-      e.points.push(newPoint);
-      e.points.sort((a,b)=>a[0]-b[0]);
-      selectedPoint.set(e,newPoint);
-    })));
-    if (point && e.points.includes(point)) {
-      pointRow.append(
-        labeled('Point time (s)',field(+(point[0]*duration()).toFixed(3),duration(),.001,n=>{
-          point[0]=n/duration();
-          e.points.sort((a,b)=>a[0]-b[0]);
-        })),
-        labeled('Point level (%)',field(Math.round(point[1]*100),100,1,n=>point[1]=n/100)),
-        button('Delete point',()=>change(()=>e.points.splice(e.points.indexOf(point),1))));
-    }
-    band.append(pointRow);
-    bindLane(canvas,e);
-    host.append(band);
-    drawWave(canvas,e);
+const timeAt = (e, box) => {
+  const r = box.getBoundingClientRect();
+  return clamp((e.clientX-r.left)/r.width)*span()-M();
+};
+function syncTail() {
+  const on = effects.some(e => e.enabled && e.name==='Haunted Room');
+  if (on && trimEnd >= D()-.001 && trimEnd < D()+TAIL) trimEnd = D()+TAIL;
+  else if (!on && Math.abs(trimEnd-(D()+TAIL)) < .001) trimEnd = D();
+}
+function drawTrim() {
+  if (!audio) return;
+  const a = pct(trimStart), b = pct(trimEnd);
+  $('thL').style.left = a+'%'; $('thR').style.left = b+'%';
+  $('shL').style.width = a+'%';
+  $('shR').style.left = b+'%'; $('shR').style.width = (100-b)+'%';
+}
+drag($('thL'), e => { trimStart = Math.min(timeAt(e,$('wave')), trimEnd-.05); drawTrim(); scheduleRender(); });
+drag($('thR'), e => { trimEnd = Math.max(timeAt(e,$('wave')), trimStart+.05); drawTrim(); scheduleRender(); });
+
+function reorder(list, from, to) {
+  change(() => {
+    const slots = effects.map((e,i) => e.enabled ? i : -1).filter(i => i >= 0);
+    const next = list.slice();
+    next.splice(to, 0, next.splice(from, 1)[0]);
+    slots.forEach((slot,i) => { effects[slot] = next[i]; });
   });
 }
-function bindLane(canvas,e) {
-  let gesture;
-  function xy(event) {
-    const bounds=canvas.getBoundingClientRect();
-    return [clamp((event.clientX-bounds.left)/bounds.width),
-      clamp(1-(event.clientY-bounds.top-7)/(bounds.height-14))];
-  }
-  canvas.onpointerdown=event=>{
-    if (!available() || gesture || event.button!==0) return;
-    const [x,y]=xy(event), w=canvas.clientWidth;
-    let key=null;
-    if (e.name==='Ghost Whisper' && event.offsetY<16) {
-      if (Math.abs(x-e.start)*w<12) key='start';
-      if (Math.abs(x-e.end)*w<12) key='end';
-    }
-    const before=clone(effects);
-    let point;
-    if (!key) {
-      point=e.points.find(p=>Math.abs(p[0]-x)*w<11 && Math.abs(p[1]-y)*(canvas.clientHeight-14)<12);
-      if (!point) {point=[x,y];e.points.push(point);e.points.sort((a,b)=>a[0]-b[0]);}
-      selectedPoint.set(e,point);
-    }
-    gesture={before,key,point,id:event.pointerId};
-    canvas.setPointerCapture(event.pointerId);
-    drawWave(canvas,e);
+function bindReorder(bar, items, k) {
+  let timer, g, sx, sy;
+  const row = items[k].row;
+  bar.onpointerdown = e => {
+    if ((e.target !== bar && !e.target.classList.contains('rl')) || !available() || e.button !== 0) return;
+    sx = e.clientX; sy = e.clientY;
+    const id = e.pointerId;
+    timer = setTimeout(() => {
+      g = {id, y0: sy, to: k};
+      bar.setPointerCapture(id);
+      row.style.transition = 'none'; row.style.zIndex = 3; row.style.opacity = .85;
+    }, 250);
   };
-  canvas.onpointermove=event=>{
-    if (gesture?.id!==event.pointerId) return;
-    const [x,y]=xy(event);
-    if (gesture.key==='start') e.start=Math.min(e.end,x);
-    else if (gesture.key==='end') e.end=Math.max(e.start,x);
-    else {
-      gesture.point[0]=x;gesture.point[1]=y;
-      e.points.sort((a,b)=>a[0]-b[0]);
+  bar.onpointermove = e => {
+    if (!g) {
+      if (timer && Math.hypot(e.clientX-sx, e.clientY-sy) > 8) { clearTimeout(timer); timer = null; }
+      return;
     }
-    drawWave(canvas,e);
-    scheduleRender();
+    const dy = e.clientY-g.y0, h = row.offsetHeight+4;
+    g.to = Math.max(0, Math.min(items.length-1, k+Math.round(dy/h)));
+    items.forEach((it,i) => {
+      const shift = i===k ? dy : (k<g.to && i>k && i<=g.to) ? -h : (k>g.to && i<k && i>=g.to) ? h : 0;
+      it.row.style.transform = 'translateY('+shift+'px)';
+    });
   };
-  canvas.onpointerup=canvas.onpointercancel=event=>{
-    if (gesture?.id!==event.pointerId) return;
-    const {before}=gesture;
-    gesture=null;
-    commit(before,false);
-    drawEffects();
+  bar.onpointerup = bar.onpointercancel = () => {
+    clearTimeout(timer); timer = null;
+    if (!g) return;
+    const to = g.to;
+    g = null;
+    if (to !== k) reorder(items.map(it => it.e), k, to);
+    else drawRibs();
   };
 }
-$('add').onclick=() => change(()=>{
-  const name=$('preset').value;
-  effects.push({name,enabled:true,chain:false,amount:defaults[presets.indexOf(name)],
-    start:.68,end:1,fade:.1,points:[]});
-});
+function drawRibs() {
+  const host = $('ribs'), d = D(), items = [];
+  host.replaceChildren();
+  effects.forEach(e => {
+    if (!e.enabled) return;
+    const row = element('div','','rib'), bar = element('div','','rb');
+    bar.style.background = colors[presets.indexOf(e.name)];
+    const place = () => {
+      bar.style.left = pct(e.start*d)+'%';
+      bar.style.width = (pct(e.end*d)-pct(e.start*d))+'%';
+    };
+    place();
+    bar.append(element('span', e.name, 'rl'));
+    for (const key of ['start','end']) {
+      const handle = element('div','','eh '+(key==='start' ? 'l' : 'r'));
+      drag(handle, ev => {
+        const f = clamp(timeAt(ev,row)/d);
+        if (key==='start') e.start = Math.min(f, e.end-.01);
+        else e.end = Math.max(f, e.start+.01);
+        place();
+        scheduleRender();
+      });
+      bar.append(handle);
+    }
+    row.append(bar);
+    host.append(row);
+    items.push({row, bar, e});
+  });
+  items.forEach((it,k) => bindReorder(it.bar, items, k));
+}
+function drawPills() {
+  const host = $('pills');
+  host.replaceChildren();
+  effects.forEach((e,i) => {
+    const pill = element('div','','pill'+(e.enabled ? '' : ' off'));
+    pill.style.borderLeftColor = colors[presets.indexOf(e.name)];
+    const on = element('input');
+    on.type = 'checkbox'; on.checked = e.enabled;
+    on.setAttribute('aria-label','Use '+e.name);
+    on.onchange = () => change(() => { e.enabled = on.checked; syncTail(); });
+    const amount = element('input');
+    Object.assign(amount,{type:'range',min:0,max:100,value:Math.round(e.amount*100)});
+    amount.setAttribute('aria-label',e.name+' strength');
+    let initial;
+    amount.oninput = () => { initial ||= state(); e.amount = +amount.value/100; scheduleRender(); };
+    amount.onchange = () => { if (initial) commit(initial,false); initial = null; };
+    const mode = button(e.chain ? 'Chained' : 'Original', () => change(() => { e.chain = !e.chain; }));
+    mode.title = 'Process audio from the original recording or from the effects above';
+    const move = delta => change(() => {
+      const [cur] = effects.splice(i,1);
+      effects.splice(i+delta,0,cur);
+    });
+    pill.append(on, element('b',e.name), amount, mode,
+      button('▲',() => move(-1), i===0), button('▼',() => move(1), i===effects.length-1),
+      button('×',() => change(() => { effects.splice(i,1); syncTail(); })));
+    host.append(pill);
+  });
+}
+function drawUI() { drawWave($('wave')); drawTrim(); drawRibs(); drawPills(); }
+
+$('addfx').onchange = () => {
+  const name = $('addfx').value;
+  $('addfx').value = '';
+  if (name && available()) change(() => { effects.push(newEffect(name,true)); syncTail(); });
+};
 $('undo').onclick=()=>travel(history,future);
 $('redo').onclick=()=>travel(future,history);
-window.addEventListener('resize',()=>{
-  drawWave($('wave'));
-  document.querySelectorAll('.lane').forEach((lane,index)=>drawWave(lane,effects[index]));
-});
+window.addEventListener('resize',()=>drawWave($('wave')));
 (async()=>{
   drawWave($('wave'));
   requestAnimationFrame(tick);
@@ -725,7 +714,7 @@ window.addEventListener('resize',()=>{
     storage.onversionchange=()=>storage.close();
     const project=await disk('readonly',store=>store.get('latest'));
     if (project) {
-      await install(project.bytes,project.clipName,validateEffects(project.effects));
+      await install(project.bytes,project.clipName,validateEffects(project.effects),[project.trimStart,project.trimEnd]);
       status('Restored your last project.');
     }
   } catch (error) {
